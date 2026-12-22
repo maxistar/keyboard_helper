@@ -58,6 +58,7 @@ fn main() {
             native_shell::build_tray(app.handle())?;
             #[cfg(target_os = "macos")]
             native_shell::install_macos_application_menu(app)?;
+            secondary_windows::sync_activation_policy(app.handle(), None);
             if let Some(window) = app.get_webview_window("overlay") {
                 let window_handle = window.clone();
                 window.on_window_event(move |event| {
