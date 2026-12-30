@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -95,8 +95,8 @@ function layoutSources() {
     key,
     JSON.parse(readFileSync(path.join(root, "src", metadata.file), "utf8")),
   ]);
-  const corney = path.resolve(root, "../corney/layout_corney.json");
-  if (existsSync(corney)) sources.push(["corney", JSON.parse(readFileSync(corney, "utf8"))]);
+  const splitLayout = path.join(root, "tests", "fixtures", "layouts", "split-layout-42.json");
+  sources.push(["split-layout-42", JSON.parse(readFileSync(splitLayout, "utf8"))]);
   return sources;
 }
 

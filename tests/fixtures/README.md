@@ -6,6 +6,9 @@ should reuse them before inventing a private schema variant.
 - `layouts/` contains minimal layouts that preserve the same positional,
   ordered-layer, code-derived self-test, combo/chord, BLE, and input-source
   shapes as production layouts.
+  `layouts/split-layout-42.json` is a full-size 42-key split layout (combos, thumb fan,
+  image legends, macOS/X11/Windows input-source sync) frozen from a real external layout. It is
+  owned by Keyboard Helper and is intentionally not synchronized with any other project.
 - `configs/` contains startup, external-layout, and intentionally invalid draft
   configurations.
 - `ble/` contains transport-state examples and reviewed Keyboard Helper BLE v1 capability/event

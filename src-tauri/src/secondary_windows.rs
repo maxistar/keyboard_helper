@@ -193,7 +193,154 @@ fn secondary_window_descriptor(label: &str) -> Option<&'static SecondaryWindowDe
         .find(|descriptor| descriptor.label == label)
 }
 
+/// Platform-neutral form of the macOS activation policy so the decision rule is
+/// unit-testable everywhere; only macOS applies it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DesktopActivationPolicy {
+    Regular,
+    Accessory,
+}
+
+/// Regular while any registered secondary window is open (visible or minimized);
+/// the overlay and any other unregistered window never count.
+fn activation_policy_for<'a>(
+    open_labels: impl IntoIterator<Item = &'a str>,
+) -> DesktopActivationPolicy {
+    if open_labels
+        .into_iter()
+        .any(|label| secondary_window_descriptor(label).is_some())
+    {
+        DesktopActivationPolicy::Regular
+    } else {
+        DesktopActivationPolicy::Accessory
+    }
+}
+
+/// Recomputes the macOS activation policy from the live state of registered
+/// windows. `closing_label` is excluded because a window being destroyed can
+/// still be reported by the window manager during its own event.
+#[cfg(target_os = "macos")]
+pub(crate) fn sync_activation_policy(app_handle: &tauri::AppHandle, closing_label: Option<&str>) {
+    let open_labels: Vec<&str> = SECONDARY_WINDOWS
+        .iter()
+        .map(|descriptor| descriptor.label)
+        .filter(|label| Some(*label) != closing_label)
+        .filter(|label| {
+            app_handle.get_webview_window(label).is_some_and(|window| {
+                window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false)
+            })
+        })
+        .collect();
+    let policy = match activation_policy_for(open_labels) {
+        DesktopActivationPolicy::Regular => tauri::ActivationPolicy::Regular,
+        DesktopActivationPolicy::Accessory => tauri::ActivationPolicy::Accessory,
+    };
+    if let Err(error) = app_handle.set_activation_policy(policy) {
+        eprintln!("Failed to set activation policy: {error}");
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn sync_activation_policy(_app_handle: &tauri::AppHandle, _closing_label: Option<&str>) {
+}
+
+/// Switches to Regular and brings the application forward so a window opened
+/// while another app is frontmost (e.g. from the tray) does not land behind it.
+///
+/// macOS only rebuilds the menu bar when the active application changes. When
+/// the accessory app is already active (the user clicked the overlay menu),
+/// switching to Regular leaves the previous app's menu bar on screen, so the
+/// Dock is activated briefly and the app re-activates itself afterwards.
+#[cfg(target_os = "macos")]
+fn enter_regular_and_activate(app_handle: &tauri::AppHandle) {
+    const NS_APPLICATION_ACTIVATION_POLICY_REGULAR: isize = 0;
+    let reactivate_handle = app_handle.clone();
+    let _ = app_handle.run_on_main_thread(move || {
+        use objc2::runtime::{AnyObject, Bool};
+        use objc2::{class, msg_send};
+        unsafe {
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            if app.is_null() {
+                return;
+            }
+            let current_policy: isize = msg_send![app, activationPolicy];
+            if current_policy == NS_APPLICATION_ACTIVATION_POLICY_REGULAR {
+                let _: () = msg_send![app, activateIgnoringOtherApps: true];
+                return;
+            }
+            let _: Bool =
+                msg_send![app, setActivationPolicy: NS_APPLICATION_ACTIVATION_POLICY_REGULAR];
+            let already_active: Bool = msg_send![app, isActive];
+            if !already_active.as_bool() {
+                let _: () = msg_send![app, activateIgnoringOtherApps: true];
+                return;
+            }
+            let dock_id = objc2_foundation::NSString::from_str("com.apple.dock");
+            let running: *mut AnyObject = msg_send![
+                class!(NSRunningApplication),
+                runningApplicationsWithBundleIdentifier: &*dock_id
+            ];
+            let dock: *mut AnyObject = if running.is_null() {
+                std::ptr::null_mut()
+            } else {
+                msg_send![running, firstObject]
+            };
+            if dock.is_null() {
+                let _: () = msg_send![app, activateIgnoringOtherApps: true];
+                return;
+            }
+            let _: Bool = msg_send![dock, activateWithOptions: 0usize];
+        }
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            let _ = reactivate_handle.run_on_main_thread(|| {
+                use objc2::runtime::AnyObject;
+                use objc2::{class, msg_send};
+                unsafe {
+                    let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+                    if !app.is_null() {
+                        let _: () = msg_send![app, activateIgnoringOtherApps: true];
+                    }
+                }
+            });
+        });
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn enter_regular_and_activate(_app_handle: &tauri::AppHandle) {}
+
+fn watch_secondary_window_lifecycle(app_handle: &tauri::AppHandle, label: &'static str) {
+    let Some(window) = app_handle.get_webview_window(label) else {
+        return;
+    };
+    let handle = app_handle.clone();
+    window.on_window_event(move |event| match event {
+        tauri::WindowEvent::Destroyed => sync_activation_policy(&handle, Some(label)),
+        // Hide (Command-H), minimize and similar transitions only surface as
+        // focus changes; defer so the window state has settled before reading it.
+        tauri::WindowEvent::Focused(_) => {
+            let deferred = handle.clone();
+            let _ = handle.run_on_main_thread(move || sync_activation_policy(&deferred, None));
+        }
+        _ => {}
+    });
+}
+
 fn open_or_focus_secondary_window(
+    app_handle: &tauri::AppHandle,
+    descriptor: &SecondaryWindowDescriptor,
+    url: String,
+) -> Result<SecondaryWindowOpenResult, String> {
+    enter_regular_and_activate(app_handle);
+    let result = show_or_create_secondary_window(app_handle, descriptor, url);
+    if result.is_err() {
+        sync_activation_policy(app_handle, None);
+    }
+    result
+}
+
+fn show_or_create_secondary_window(
     app_handle: &tauri::AppHandle,
     descriptor: &SecondaryWindowDescriptor,
     url: String,
@@ -225,6 +372,7 @@ fn open_or_focus_secondary_window(
             .center()
             .build()
             .map_err(|error| secondary_window_creation_error(descriptor, &error.to_string()))?;
+            watch_secondary_window_lifecycle(app_handle, descriptor.label);
             window.set_focus().map_err(|error| error.to_string())?;
             Ok(SecondaryWindowOpenResult::Created)
         }
@@ -553,9 +701,42 @@ pub(crate) async fn run_secondary_window_smoke(
 #[cfg(test)]
 mod tests {
     use super::{
-        secondary_window_action, secondary_window_creation_error, secondary_window_descriptor,
-        self_test_url, SecondaryWindowAction, KEYBOARD_SELF_TEST_WINDOW, SECONDARY_WINDOWS,
+        activation_policy_for, secondary_window_action, secondary_window_creation_error,
+        secondary_window_descriptor, self_test_url, DesktopActivationPolicy, SecondaryWindowAction,
+        KEYBOARD_SELF_TEST_WINDOW, SECONDARY_WINDOWS,
     };
+
+    #[test]
+    fn activation_policy_is_accessory_without_registered_windows() {
+        assert_eq!(
+            activation_policy_for([]),
+            DesktopActivationPolicy::Accessory
+        );
+    }
+
+    #[test]
+    fn activation_policy_ignores_the_overlay() {
+        assert_eq!(
+            activation_policy_for(["overlay"]),
+            DesktopActivationPolicy::Accessory
+        );
+    }
+
+    #[test]
+    fn activation_policy_is_regular_with_one_registered_window() {
+        assert_eq!(
+            activation_policy_for(["overlay", SETTINGS_WINDOW_LABEL]),
+            DesktopActivationPolicy::Regular
+        );
+    }
+
+    #[test]
+    fn activation_policy_is_regular_with_several_registered_windows() {
+        assert_eq!(
+            activation_policy_for([TYPING_INSIGHTS_WINDOW_LABEL, KEYBOARD_SNAKE_WINDOW_LABEL]),
+            DesktopActivationPolicy::Regular
+        );
+    }
     use crate::native_constants::{
         KEYBOARD_SELF_TEST_WINDOW_LABEL, KEYBOARD_SNAKE_WINDOW_LABEL, SETTINGS_WINDOW_LABEL,
         TYPING_INSIGHTS_WINDOW_LABEL, TYPING_INVADERS_WINDOW_LABEL,

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
@@ -115,14 +115,12 @@ test("rejects malformed XKB identifiers without rejecting the layout", () => {
   assert.match(result.error, /must use xkb:layout/);
 });
 
-// The Corney layout lives in the sibling monorepo project and is absent from standalone checkouts.
-const corneyLayoutUrl = new URL("../../corney/layout_corney.json", import.meta.url);
-const corneySkip = existsSync(corneyLayoutUrl) ? false : "requires the sibling corney/layout_corney.json";
+const splitLayoutUrl = new URL("./fixtures/layouts/split-layout-42.json", import.meta.url);
 
-test("normalizes the external Corney X11 test layout", { skip: corneySkip }, () => {
-  const corney = JSON.parse(readFileSync(corneyLayoutUrl, "utf8"));
-  const layerCount = Object.keys(corney.keyLayers).length;
-  const result = normalizeInputSourceSync(corney, layerCount, { platform: "linux" });
+test("normalizes the split-layout fixture X11 configuration", () => {
+  const splitLayout = JSON.parse(readFileSync(splitLayoutUrl, "utf8"));
+  const layerCount = Object.keys(splitLayout.keyLayers).length;
+  const result = normalizeInputSourceSync(splitLayout, layerCount, { platform: "linux" });
   assert.equal(result.error, null);
   assert.equal(result.config.adapter, "x11");
   assert.deepEqual(result.config.sources.map((source) => source.inputSourceId), [
